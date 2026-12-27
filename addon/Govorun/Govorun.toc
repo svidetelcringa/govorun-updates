@@ -1,0 +1,10 @@
+## Interface: 16001, 120105
+## Title: |cff38bdf8Говорун|r (Русская озвучка чата)
+## Notes: Автономная русская озвучка игроков и своего персонажа (18 рас + лидеры, без Spoken Players).
+## Author: Fedor & Antigravity
+## Version: 1.0.0
+## SavedVariables: GovorunDB
+
+GovorunPresets.lua
+Govorun.lua
+GovorunUI.lua
