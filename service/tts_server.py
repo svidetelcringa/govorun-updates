@@ -10,6 +10,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -666,6 +667,304 @@ class TTSManager:
 MGR: Optional[TTSManager] = None
 
 
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", ctypes.c_uint32),
+        ("Data2", ctypes.c_uint16),
+        ("Data3", ctypes.c_uint16),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_str(cls, s: str):
+        g = cls()
+        ctypes.memmove(ctypes.byref(g), uuid.UUID(s).bytes_le, 16)
+        return g
+
+
+class _WAVEFORMATEX(ctypes.Structure):
+    _pack_ = 1
+    _fields_ = [
+        ("wFormatTag", ctypes.c_uint16),
+        ("nChannels", ctypes.c_uint16),
+        ("nSamplesPerSec", ctypes.c_uint32),
+        ("nAvgBytesPerSec", ctypes.c_uint32),
+        ("nBlockAlign", ctypes.c_uint16),
+        ("wBitsPerSample", ctypes.c_uint16),
+        ("cbSize", ctypes.c_uint16),
+    ]
+
+
+class _PROPERTYKEY(ctypes.Structure):
+    _fields_ = [("fmtid", _GUID), ("pid", ctypes.c_uint32)]
+
+
+class _PROPVARIANT(ctypes.Structure):
+    _fields_ = [
+        ("vt", ctypes.c_uint16),
+        ("r1", ctypes.c_uint16),
+        ("r2", ctypes.c_uint16),
+        ("r3", ctypes.c_uint16),
+        ("pwszVal", ctypes.c_wchar_p),
+        ("pad", ctypes.c_uint64),
+    ]
+
+
+_CLSID_MMDeviceEnumerator = _GUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+_IID_IMMDeviceEnumerator = _GUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+_IID_IAudioClient = _GUID.from_str("{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}")
+_IID_IAudioRenderClient = _GUID.from_str("{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}")
+_PKEY_Device_FriendlyName = _PROPERTYKEY(_GUID.from_str("{a45c254e-df1c-4efd-8020-67d146a850e0}"), 14)
+
+
+def _com_call(ptr, idx: int, restype, argtypes: list, *args):
+    vtbl = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[idx])(ptr, *args)
+
+
+def _com_release(ptr):
+    if ptr and getattr(ptr, "value", ptr):
+        try:
+            _com_call(ptr, 2, ctypes.c_ulong, [])
+        except Exception:
+            pass
+
+
+def _get_wasapi_friendly_name(dev_ptr) -> str:
+    ps = ctypes.c_void_p()
+    pv = _PROPVARIANT()
+    try:
+        if _com_call(dev_ptr, 4, ctypes.c_long, [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], 0, ctypes.byref(ps)) != 0:
+            return ""
+        if _com_call(ps, 5, ctypes.c_long, [ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT)], ctypes.byref(_PKEY_Device_FriendlyName), ctypes.byref(pv)) != 0:
+            return ""
+        name = pv.pwszVal or ""
+        ctypes.windll.ole32.PropVariantClear(ctypes.byref(pv))
+        return name
+    except Exception:
+        return ""
+    finally:
+        _com_release(ps)
+
+
+def _read_wow_sound_driver(cfg: dict) -> str:
+    try:
+        addons_dir = _find_wow_addons_dir(cfg)
+        if addons_dir is None:
+            return ""
+        wtf = addons_dir.parent.parent / "WTF" / "Config.wtf"
+        if not wtf.exists():
+            return ""
+        for line in wtf.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r'^\s*SET\s+Sound_OutputDriverName\s+"([^"]+)"', line, re.IGNORECASE)
+            if m:
+                val = m.group(1).strip()
+                if val and val.lower() not in ("system default", "default"):
+                    return val
+    except Exception:
+        pass
+    return ""
+
+
+class WASAPIStreamer:
+    """Modern Windows 10/11 Core Audio WASAPI Shared-Mode 48 kHz Stereo Float32 player (same API as Wow.exe/Discord)."""
+
+    _logged_device: Optional[str] = None
+
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.enum_ptr = ctypes.c_void_p()
+        self.dev_ptr = ctypes.c_void_p()
+        self.ac_ptr = ctypes.c_void_p()
+        self.rc_ptr = ctypes.c_void_p()
+        self.buf_frames = 0
+        self.started = False
+        self.open_ok = False
+        self.prev_sample = 0.0
+        self.has_prev = False
+        self.dev_name = ""
+
+    def open(self) -> bool:
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0)
+            hr = ctypes.oledll.ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_MMDeviceEnumerator), None, 23,
+                ctypes.byref(_IID_IMMDeviceEnumerator), ctypes.byref(self.enum_ptr)
+            )
+            if hr != 0:
+                return False
+
+            # 1) Match WoW's explicit Sound_OutputDriverName if set in Config.wtf
+            wow_drv = _read_wow_sound_driver(self.cfg)
+            chosen_dev = ctypes.c_void_p()
+
+            coll_ptr = ctypes.c_void_p()
+            endpoints = []
+            if _com_call(self.enum_ptr, 3, ctypes.c_long, [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(coll_ptr)) == 0:
+                cnt = ctypes.c_uint32()
+                _com_call(coll_ptr, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(cnt))
+                for i in range(cnt.value):
+                    d = ctypes.c_void_p()
+                    if _com_call(coll_ptr, 4, ctypes.c_long, [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], i, ctypes.byref(d)) == 0:
+                        endpoints.append((_get_wasapi_friendly_name(d), d))
+                _com_release(coll_ptr)
+
+            if wow_drv:
+                wl = wow_drv.lower()
+                for nm, d in endpoints:
+                    if wl in nm.lower() or nm.lower() in wl:
+                        chosen_dev = d
+                        self.dev_name = nm
+                        break
+
+            # 2) Otherwise use Windows eConsole default (same as WoW System Default),
+            #    unless eConsole accidentally fell back to Realtek while a USB headset is active!
+            if not chosen_dev.value:
+                def_dev = ctypes.c_void_p()
+                if _com_call(self.enum_ptr, 4, ctypes.c_long, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], 0, 0, ctypes.byref(def_dev)) == 0:
+                    def_name = _get_wasapi_friendly_name(def_dev)
+                    if "realtek" in def_name.lower():
+                        for nm, d in endpoints:
+                            nl = nm.lower()
+                            if ("usb" in nl or "headset" in nl or "гарнитура" in nl) and "microphone" not in nl and "микрофон" not in nl:
+                                _com_release(def_dev)
+                                chosen_dev = d
+                                self.dev_name = nm
+                                break
+                    if not chosen_dev.value:
+                        chosen_dev = def_dev
+                        self.dev_name = def_name
+
+            # Release unused enumerated endpoints
+            for nm, d in endpoints:
+                if d.value != chosen_dev.value:
+                    _com_release(d)
+
+            if not chosen_dev.value:
+                self.close(abort=True)
+                return False
+            self.dev_ptr = chosen_dev
+
+            if _com_call(self.dev_ptr, 3, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.c_uint32, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                         ctypes.byref(_IID_IAudioClient), 23, None, ctypes.byref(self.ac_ptr)) != 0:
+                self.close(abort=True)
+                return False
+
+            # 48000 Hz, 2-channel Stereo, 32-bit IEEE Float + AUTOCONVERTPCM | SRC_DEFAULT_QUALITY
+            wfx = _WAVEFORMATEX(
+                wFormatTag=3, nChannels=2, nSamplesPerSec=48000,
+                nAvgBytesPerSec=48000 * 8, nBlockAlign=8, wBitsPerSample=32, cbSize=0
+            )
+            flags = 0x80000000 | 0x08000000
+            if _com_call(self.ac_ptr, 3, ctypes.c_long,
+                         [ctypes.c_int, ctypes.c_uint32, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(_WAVEFORMATEX), ctypes.c_void_p],
+                         0, flags, 2500000, 0, ctypes.byref(wfx), None) != 0:
+                self.close(abort=True)
+                return False
+
+            bf = ctypes.c_uint32()
+            _com_call(self.ac_ptr, 4, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(bf))
+            self.buf_frames = bf.value
+
+            if _com_call(self.ac_ptr, 14, ctypes.c_long, [ctypes.POINTER(_GUID), ctypes.POINTER(ctypes.c_void_p)],
+                         ctypes.byref(_IID_IAudioRenderClient), ctypes.byref(self.rc_ptr)) != 0:
+                self.close(abort=True)
+                return False
+
+            self.open_ok = True
+            if WASAPIStreamer._logged_device != self.dev_name:
+                WASAPIStreamer._logged_device = self.dev_name
+                log(f"WASAPI Stereo output -> {self.dev_name}")
+            return True
+        except Exception as e:
+            log(f"WARN: WASAPI open failed: {e}")
+            self.close(abort=True)
+            return False
+
+    def write_pcm16_24k(self, pcm_bytes: bytes, gain: float, abort_check=None) -> bool:
+        if not self.open_ok or len(pcm_bytes) < 2:
+            return False
+        s24 = np.frombuffer(pcm_bytes[: len(pcm_bytes) & ~1], dtype=np.int16).astype(np.float32) * (gain / 32768.0)
+        if s24.size == 0:
+            return True
+        # Smooth linear interpolation 24000 Hz -> 48000 Hz + Stereo [L, R]
+        prev = np.empty_like(s24)
+        prev[0] = self.prev_sample if self.has_prev else s24[0]
+        prev[1:] = s24[:-1]
+        self.prev_sample = float(s24[-1])
+        self.has_prev = True
+
+        s48 = np.empty(s24.size * 2, dtype=np.float32)
+        s48[0::2] = 0.5 * (prev + s24)
+        s48[1::2] = s24
+        np.clip(s48, -0.99, 0.99, out=s48)
+        stereo = np.column_stack((s48, s48))  # shape (N_frames, 2), contiguous float32
+        stereo = np.ascontiguousarray(stereo, dtype=np.float32)
+
+        total_frames = stereo.shape[0]
+        idx = 0
+        pad = ctypes.c_uint32()
+        p_data = ctypes.c_void_p()
+
+        while idx < total_frames:
+            if abort_check and abort_check():
+                return False
+            if _com_call(self.ac_ptr, 6, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pad)) != 0:
+                return False
+            avail = int(self.buf_frames) - int(pad.value)
+            if avail <= 240:
+                if not self.started:
+                    _com_call(self.ac_ptr, 10, ctypes.c_long, [])
+                    self.started = True
+                time.sleep(0.012)
+                continue
+            take = min(avail, total_frames - idx)
+            if _com_call(self.rc_ptr, 3, ctypes.c_long, [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], take, ctypes.byref(p_data)) != 0:
+                return False
+            sub = stereo[idx : idx + take]
+            ctypes.memmove(p_data, sub.ctypes.data, sub.nbytes)
+            _com_call(self.rc_ptr, 4, ctypes.c_long, [ctypes.c_uint32, ctypes.c_uint32], take, 0)
+            idx += take
+            if not self.started:
+                _com_call(self.ac_ptr, 10, ctypes.c_long, [])
+                self.started = True
+        return True
+
+    def drain(self, abort_check=None, heartbeat_cb=None):
+        if not self.open_ok or not self.started:
+            return
+        pad = ctypes.c_uint32()
+        ticks = 0
+        while True:
+            if abort_check and abort_check():
+                return
+            if _com_call(self.ac_ptr, 6, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(pad)) != 0:
+                break
+            if pad.value == 0:
+                break
+            time.sleep(0.015)
+            ticks += 1
+            if heartbeat_cb and (ticks % 8 == 0):
+                heartbeat_cb()
+
+    def close(self, abort: bool = False):
+        if self.ac_ptr and self.ac_ptr.value and self.started:
+            try:
+                _com_call(self.ac_ptr, 11, ctypes.c_long, [])
+            except Exception:
+                pass
+        self.started = False
+        self.open_ok = False
+        _com_release(self.rc_ptr)
+        _com_release(self.ac_ptr)
+        _com_release(self.dev_ptr)
+        _com_release(self.enum_ptr)
+        self.rc_ptr = ctypes.c_void_p()
+        self.ac_ptr = ctypes.c_void_p()
+        self.dev_ptr = ctypes.c_void_p()
+        self.enum_ptr = ctypes.c_void_p()
+
+
 class TTSHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -727,6 +1026,8 @@ class TTSHandler(BaseHTTPRequestHandler):
             voice = str(body.get("voice", "orc_male"))
             speaker = int(body.get("speaker", 0))
             text = str(body.get("text", "")).strip()
+            vol_pct = float(body.get("volume", 100))
+            gain = max(0.0, min(1.0, vol_pct / 100.0))
             if not text:
                 self.send_response(200)
                 self.send_header("Content-Type", "audio/pcm")
@@ -740,21 +1041,54 @@ class TTSHandler(BaseHTTPRequestHandler):
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
 
+            use_direct_wasapi = bool(MGR and MGR.cfg.get("direct_wasapi", bool(MGR.cfg.get("auto_update", False))))
+            wasapi: Optional[WASAPIStreamer] = None
+            if use_direct_wasapi and MGR is not None:
+                w_player = WASAPIStreamer(MGR.cfg)
+                if w_player.open():
+                    wasapi = w_player
+
             disconnected = False
-            try:
-                for chunk in MGR.stream_pcm(voice, speaker, text):
-                    if not chunk:
-                        continue
-                    hdr = f"{len(chunk):x}\r\n".encode("ascii")
+
+            def _send_http_chunk(payload_bytes: bytes):
+                nonlocal disconnected
+                if disconnected or not payload_bytes:
+                    return
+                try:
+                    hdr = f"{len(payload_bytes):x}\r\n".encode("ascii")
                     self.wfile.write(hdr)
-                    self.wfile.write(chunk)
+                    self.wfile.write(payload_bytes)
                     self.wfile.write(b"\r\n")
                     self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    disconnected = True
+
+            try:
+                for chunk in MGR.stream_pcm(voice, speaker, text, abort_check=lambda: disconnected):
+                    if not chunk or disconnected:
+                        continue
+                    if wasapi is not None:
+                        # Slice into 80ms sub-chunks (3840 bytes @ 24kHz PCM16) for instant abort detection
+                        step_b = 3840
+                        for off in range(0, len(chunk), step_b):
+                            if disconnected:
+                                break
+                            sub = chunk[off : off + step_b]
+                            if not wasapi.write_pcm16_24k(sub, gain, abort_check=lambda: disconnected):
+                                break
+                            # Tiny 32-byte silent sync heartbeat so SAPI bridge detects stop/abort immediately without double audio
+                            _send_http_chunk(b"\x00" * 32)
+                    else:
+                        _send_http_chunk(chunk)
+                if wasapi is not None and not disconnected:
+                    wasapi.drain(abort_check=lambda: disconnected, heartbeat_cb=lambda: _send_http_chunk(b"\x00" * 32))
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 disconnected = True
             except Exception as e:
                 log(f"ERROR in /speak ({voice}#{speaker}): {e}")
             finally:
+                if wasapi is not None:
+                    wasapi.close(abort=disconnected)
                 if not disconnected:
                     try:
                         self.wfile.write(b"0\r\n\r\n")
@@ -842,6 +1176,10 @@ def auto_update_from_github(cfg: dict):
             os.replace(tmp, dest)
         ver_file.write_text(remote_ver, encoding="utf-8")
         log(f"Auto-updated Govorun to v{remote_ver} ({len(files)} files)")
+        if any(str(r).replace("\\", "/").endswith("service/tts_server.py") for r in files):
+            log(f"Restarting tts_server.py to activate v{remote_ver} (watcher will relaunch in 3s)...")
+            time.sleep(0.3)
+            os._exit(0)
     except Exception as e:
         log(f"Auto-update check skipped: {e}")
 
