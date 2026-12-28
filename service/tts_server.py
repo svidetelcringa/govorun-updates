@@ -794,51 +794,10 @@ class WASAPIStreamer:
             if hr != 0:
                 return False
 
-            # 1) Match WoW's explicit Sound_OutputDriverName if set in Config.wtf
-            wow_drv = _read_wow_sound_driver(self.cfg)
+            # Always use current Windows Default Playback Device (eRender=0, eConsole=0) — reflects mmsys.cpl immediately!
             chosen_dev = ctypes.c_void_p()
-
-            coll_ptr = ctypes.c_void_p()
-            endpoints = []
-            if _com_call(self.enum_ptr, 3, ctypes.c_long, [ctypes.c_int, ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], 0, 1, ctypes.byref(coll_ptr)) == 0:
-                cnt = ctypes.c_uint32()
-                _com_call(coll_ptr, 3, ctypes.c_long, [ctypes.POINTER(ctypes.c_uint32)], ctypes.byref(cnt))
-                for i in range(cnt.value):
-                    d = ctypes.c_void_p()
-                    if _com_call(coll_ptr, 4, ctypes.c_long, [ctypes.c_uint32, ctypes.POINTER(ctypes.c_void_p)], i, ctypes.byref(d)) == 0:
-                        endpoints.append((_get_wasapi_friendly_name(d), d))
-                _com_release(coll_ptr)
-
-            if wow_drv:
-                wl = wow_drv.lower()
-                for nm, d in endpoints:
-                    if wl in nm.lower() or nm.lower() in wl:
-                        chosen_dev = d
-                        self.dev_name = nm
-                        break
-
-            # 2) Otherwise use Windows eConsole default (same as WoW System Default),
-            #    unless eConsole accidentally fell back to Realtek while a USB headset is active!
-            if not chosen_dev.value:
-                def_dev = ctypes.c_void_p()
-                if _com_call(self.enum_ptr, 4, ctypes.c_long, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], 0, 0, ctypes.byref(def_dev)) == 0:
-                    def_name = _get_wasapi_friendly_name(def_dev)
-                    if "realtek" in def_name.lower():
-                        for nm, d in endpoints:
-                            nl = nm.lower()
-                            if ("usb" in nl or "headset" in nl or "гарнитура" in nl) and "microphone" not in nl and "микрофон" not in nl:
-                                _com_release(def_dev)
-                                chosen_dev = d
-                                self.dev_name = nm
-                                break
-                    if not chosen_dev.value:
-                        chosen_dev = def_dev
-                        self.dev_name = def_name
-
-            # Release unused enumerated endpoints
-            for nm, d in endpoints:
-                if d.value != chosen_dev.value:
-                    _com_release(d)
+            if _com_call(self.enum_ptr, 4, ctypes.c_long, [ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], 0, 0, ctypes.byref(chosen_dev)) == 0 and chosen_dev.value:
+                self.dev_name = _get_wasapi_friendly_name(chosen_dev)
 
             if not chosen_dev.value:
                 self.close(abort=True)
@@ -1193,6 +1152,11 @@ def main():
 
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     MGR = TTSManager()
+    if MGR.cfg.get("auto_update", False):
+        try:
+            (SERVICE_DIR / "audio_device.txt").unlink(missing_ok=True)
+        except Exception:
+            pass
     threading.Thread(target=auto_update_from_github, args=(MGR.cfg,), daemon=True).start()
     eng = MGR.cfg.get("engine", "cosy3")
     MGR.load_engine(eng)
