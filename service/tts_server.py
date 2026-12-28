@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "cosy3_spk2info": str(ROOT / "models_baked" / "spk2info_cosy3.pt"),
     "cosy3_first_chunk_hop": 25,
     "cosy3_n_timesteps": 8,
-    "cosy3_turbo_first_chunk_hop": 25,
+    "cosy3_turbo_first_chunk_hop": 20,
     "cosy3_turbo_n_timesteps": 6,
     "max_lru_items": 1000,
     "auto_update": False,
@@ -52,7 +52,7 @@ DEFAULT_CONFIG = {
 
 PROFILES = {
     "cosy3": ("cosy3_first_chunk_hop", "cosy3_n_timesteps", 25, 8),
-    "cosy3_turbo": ("cosy3_turbo_first_chunk_hop", "cosy3_turbo_n_timesteps", 25, 6),
+    "cosy3_turbo": ("cosy3_turbo_first_chunk_hop", "cosy3_turbo_n_timesteps", 20, 6),
 }
 
 WOW_COLOR_RE = re.compile(r"\|c[0-9A-Fa-f]{8}(.*?)\|r", re.DOTALL)
@@ -78,14 +78,9 @@ def log(msg: str):
 
 
 def trim_process_ram():
-    """Release unused CPU load buffers back to Windows so background RAM stays low."""
+    """Run lightweight Python GC without trimming OS working set (avoids pagefile stalls)."""
     try:
         gc.collect()
-        k32 = ctypes.windll.kernel32
-        psapi = ctypes.windll.psapi
-        h = k32.GetCurrentProcess()
-        psapi.EmptyWorkingSet(h)
-        k32.SetProcessWorkingSetSize(h, ctypes.c_size_t(-1), ctypes.c_size_t(-1))
     except Exception:
         pass
 
@@ -97,6 +92,9 @@ def load_config() -> dict:
             cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8-sig")))
         except Exception as e:
             log(f"WARN: failed reading config.json: {e}")
+    # Auto-migrate legacy turbo hop=25 to 20 so friends get a real speedup after auto-update
+    if cfg.get("cosy3_turbo_first_chunk_hop") == 25:
+        cfg["cosy3_turbo_first_chunk_hop"] = 20
     return cfg
 
 
@@ -434,6 +432,11 @@ class TTSManager:
         self.lock = threading.Lock()
         self.gpu_lock = threading.Lock()
         self.hi_stream = None
+        if torch.cuda.is_available():
+            try:
+                self.hi_stream = torch.cuda.Stream(priority=-1)
+            except Exception:
+                self.hi_stream = torch.cuda.Stream()
         self.engine_name: Optional[str] = None
         self.cosy = None
         self.ready = False
@@ -537,9 +540,62 @@ class TTSManager:
 
         with self.gpu_lock:
             self.ready = False
-            log(f"Loading Fun-CosyVoice3-0.5B (profile={engine}) from {model_dir} (fp16={fp16})...")
+            gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+            stream_info = f"hi_stream(prio={self.hi_stream.priority})" if self.hi_stream is not None else "default_stream"
+            log(f"Loading Fun-CosyVoice3-0.5B (profile={engine}) from {model_dir} (fp16={fp16}, gpu={gpu_name}, {stream_info})...")
             t0 = time.perf_counter()
-            cosy = AutoModel(model_dir=model_dir, fp16=fp16)
+
+            bundle_path = Path(model_dir) / "fast_fp16_bundle.pt"
+            need_save_bundle = False
+            if fp16 and torch.cuda.is_available():
+                from cosyvoice.cli.model import CosyVoice3Model
+                _orig_load = CosyVoice3Model.load
+
+                def _fast_load(model_self, llm_model, flow_model, hift_model):
+                    nonlocal need_save_bundle
+                    if bundle_path.exists() and bundle_path.stat().st_size > 500 * 1024 * 1024:
+                        try:
+                            tb = time.perf_counter()
+                            expected_llm_size = Path(llm_model).stat().st_size
+                            b = torch.load(str(bundle_path), map_location="cpu", weights_only=True, mmap=True)
+                            if (
+                                isinstance(b, dict)
+                                and all(k in b for k in ("llm", "flow", "hift"))
+                                and b.get("llm_size") == expected_llm_size
+                            ):
+                                if hasattr(model_self.llm, "llm") and hasattr(model_self.llm.llm, "model") and hasattr(model_self.llm.llm.model, "lm_head"):
+                                    model_self.llm.llm.model.lm_head = torch.nn.Identity()
+                                model_self.llm.half()
+                                model_self.llm.load_state_dict(b["llm"], strict=True, assign=True)
+                                model_self.llm.to(model_self.device).eval()
+
+                                model_self.flow.half()
+                                model_self.flow.load_state_dict(b["flow"], strict=True, assign=True)
+                                model_self.flow.to(model_self.device).eval()
+
+                                model_self.hift.load_state_dict(b["hift"], strict=True, assign=True)
+                                model_self.hift.to(model_self.device).eval()
+                                gc.collect()
+                                torch.cuda.empty_cache()
+                                log(f"Loaded fast FP16 bundle cache in {time.perf_counter()-tb:.2f}s ({bundle_path.stat().st_size / 1024**2:.1f} MB)")
+                                return
+                            log("WARN: fast FP16 bundle cache outdated/incomplete; rebuilding from source weights")
+                        except Exception as e:
+                            log(f"WARN: failed loading fast FP16 bundle cache ({e}); rebuilding")
+                            try:
+                                bundle_path.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                    _orig_load(model_self, llm_model, flow_model, hift_model)
+                    need_save_bundle = True
+
+                CosyVoice3Model.load = _fast_load
+                try:
+                    cosy = AutoModel(model_dir=model_dir, fp16=fp16)
+                finally:
+                    CosyVoice3Model.load = _orig_load
+            else:
+                cosy = AutoModel(model_dir=model_dir, fp16=fp16)
 
             if Path(spk2info_path).exists():
                 spks = torch.load(spk2info_path, map_location="cpu", weights_only=False)
@@ -569,7 +625,11 @@ class TTSManager:
             # Pre-capture ALL fixed bucketed Flow DiT CUDA Graphs once at startup (if not using TensorRT)
             if not trt_loaded and torch.cuda.is_available() and hasattr(cosy.model.flow, "decoder") and hasattr(cosy.model.flow.decoder, "prewarm_cuda_graphs"):
                 g_dtype = torch.float16 if fp16 else torch.float32
-                n_flow_graphs = cosy.model.flow.decoder.prewarm_cuda_graphs(torch.device("cuda"), g_dtype)
+                ctx = torch.cuda.stream(self.hi_stream) if self.hi_stream is not None else __import__("contextlib").nullcontext()
+                with ctx:
+                    n_flow_graphs = cosy.model.flow.decoder.prewarm_cuda_graphs(torch.device("cuda"), g_dtype)
+                if self.hi_stream is not None:
+                    self.hi_stream.synchronize()
                 log(f"Pre-captured {n_flow_graphs} bucketed Flow DiT CUDA Graphs (no live captures)")
 
             # Capture LLM decode CUDA Graph on high-priority stream
@@ -594,6 +654,32 @@ class TTSManager:
             trim_process_ram()
             vram_mb = int(torch.cuda.memory_allocated() / (1024 ** 2))
             log(f"Profile {engine} READY in {time.perf_counter()-t0:.2f}s | VRAM={vram_mb} MB | hop={hop} steps={steps}")
+
+            if need_save_bundle and fp16 and torch.cuda.is_available():
+                def _save_fast_bundle():
+                    time.sleep(3.0)
+                    try:
+                        llm_src = Path(model_dir) / "llm.pt"
+                        llm_size = llm_src.stat().st_size if llm_src.exists() else 0
+                        with self.gpu_lock:
+                            if not self.ready or self.cosy is None:
+                                return
+                            payload = {
+                                "llm_size": llm_size,
+                                "llm": {k: v.detach().cpu() for k, v in self.cosy.model.llm.state_dict().items()},
+                                "flow": {k: v.detach().cpu() for k, v in self.cosy.model.flow.state_dict().items()},
+                                "hift": {k: v.detach().cpu() for k, v in self.cosy.model.hift.state_dict().items()},
+                            }
+                        tmp_path = bundle_path.with_suffix(".pt.tmp")
+                        torch.save(payload, str(tmp_path))
+                        os.replace(str(tmp_path), str(bundle_path))
+                        del payload
+                        gc.collect()
+                        log(f"Saved fast FP16 bundle cache ({bundle_path.stat().st_size / 1024**2:.1f} MB) for faster next startups")
+                    except Exception as e:
+                        log(f"WARN: failed saving fast FP16 bundle cache: {e}")
+
+                threading.Thread(target=_save_fast_bundle, daemon=True).start()
 
     def stream_pcm(self, voice: str, speaker: int, text: str, abort_check=None):
         t0 = time.perf_counter()
@@ -1149,6 +1235,12 @@ def main():
     if mutex is None:
         log("Another instance of tts_server.py is already running; exiting.")
         return
+
+    try:
+        # ABOVE_NORMAL_PRIORITY_CLASS prevents WoW/background apps from starving the Python token loop
+        ctypes.windll.kernel32.SetPriorityClass(ctypes.windll.kernel32.GetCurrentProcess(), 0x00008000)
+    except Exception:
+        pass
 
     SERVICE_DIR.mkdir(parents=True, exist_ok=True)
     MGR = TTSManager()
