@@ -21,7 +21,7 @@ if torch.cuda.is_available():
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.benchmark = False
 
-ROOT = Path(r"C:\Work\wow\spoken-ru")
+ROOT = Path(__file__).resolve().parent.parent
 COSY_ROOT = ROOT / "CosyVoice"
 sys.path.insert(0, str(COSY_ROOT))
 sys.path.insert(0, str(COSY_ROOT / "third_party" / "Matcha-TTS"))
@@ -780,11 +780,22 @@ def _find_wow_addons_dir(cfg: dict) -> Optional[Path]:
         p = Path(explicit)
         if p.exists():
             return p
+    user_prof = os.environ.get("USERPROFILE")
+    if user_prof:
+        for sub in (
+            r"games\World of Warcraft\_forever_\Interface\AddOns",
+            r"World of Warcraft\_forever_\Interface\AddOns",
+            r"Desktop\World of Warcraft\_forever_\Interface\AddOns",
+        ):
+            cand = Path(user_prof) / sub
+            if cand.exists():
+                return cand
     for drive in ("C", "D", "E", "F"):
         for sub in (
             r"Program Files (x86)\World of Warcraft\_forever_\Interface\AddOns",
             r"World of Warcraft\_forever_\Interface\AddOns",
             r"Games\World of Warcraft\_forever_\Interface\AddOns",
+            r"games\World of Warcraft\_forever_\Interface\AddOns",
         ):
             cand = Path(f"{drive}:\\{sub}")
             if cand.exists():
@@ -862,4 +873,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        import traceback
+        log("FATAL STARTUP ERROR:\n" + traceback.format_exc())
+        raise
