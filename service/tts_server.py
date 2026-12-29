@@ -1359,7 +1359,7 @@ def _find_wow_addons_dir(cfg: dict) -> Optional[Path]:
 
 
 def auto_update_from_github(cfg: dict):
-    """Silent background check for addon/service updates from GitHub (3s timeout, never blocks TTS)."""
+    """Silent background check for addon/service updates from GitHub (10s/15s timeouts, never blocks TTS)."""
     if not cfg.get("auto_update", False):
         return
     repo = str(cfg.get("update_repo", "svidetelcringa/govorun-updates")).strip()
@@ -1371,7 +1371,7 @@ def auto_update_from_github(cfg: dict):
     cur_ver = ver_file.read_text(encoding="utf-8").strip() if ver_file.exists() else "0.0.0"
     try:
         req = urllib.request.Request(f"{base_url}/version.json", headers={"User-Agent": "GovorunUpdater/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=10) as resp:
             meta = json.loads(resp.read().decode("utf-8"))
         remote_ver = str(meta.get("version", "")).strip()
         files = meta.get("files", [])
@@ -1383,7 +1383,7 @@ def auto_update_from_github(cfg: dict):
             if ".." in rel_norm:
                 continue
             f_req = urllib.request.Request(f"{base_url}/{rel_norm}", headers={"User-Agent": "GovorunUpdater/1.0"})
-            with urllib.request.urlopen(f_req, timeout=5) as fr:
+            with urllib.request.urlopen(f_req, timeout=15) as fr:
                 data = fr.read()
             if rel_norm.startswith("addon/Govorun/") and addons_root is not None:
                 dest = addons_root / "Govorun" / rel_norm[len("addon/Govorun/") :]
